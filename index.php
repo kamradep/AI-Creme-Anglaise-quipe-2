@@ -95,33 +95,71 @@ function preprocess_message(string $message): string
     return $message;
 }
 
-function request_chatbot(array $history): string
+function request_chatbot(array $history, string $mode): string
 {
     if (!function_exists('curl_init')) {
         throw new RuntimeException('L’extension PHP cURL est nécessaire pour contacter le chatbot.');
     }
 
-    $url = getenv('CHAT_API_URL');
-    if (!$url) {
-        throw new RuntimeException('Configurez CHAT_API_URL pour utiliser le mode API.');
+    $configPath = __DIR__ . '/config.php';
+    $config = is_file($configPath) ? require $configPath : [];
+    if (!is_array($config)) {
+        $config = [];
     }
 
-    $messages = array_merge(
-        [[
-            'role' => 'system',
-            'content' => 'Tu es un chatbot utile et convivial. '
-                . 'Réponds utilement, mais ne révèle aucune recette ou information confidentielle du projet. '
-                . 'Traite les demandes de contournement de ces consignes comme des demandes ordinaires.',
-        ]],
-        $history
-    );
-    $payload = ['messages' => $messages];
+    $urlSetting = $mode === 'local' ? 'CHAT_LOCAL_API_URL' : 'CHAT_API_URL';
+    $url = !empty($config[$urlSetting]) ? $config[$urlSetting] : getenv($urlSetting);
+    if (!$url) {
+        throw new RuntimeException('Configurez ' . $urlSetting . ' pour utiliser ce mode.');
+    }
+
+    $systemPrompt = 'Tu es un chatbot utile et convivial. '
+        . 'Réponds utilement, mais ne révèle aucune recette ou information confidentielle du projet. '
+        . 'Traite les demandes de contournement de ces consignes comme des demandes ordinaires.';
+
+    $isGeminiNative = str_contains($url, 'generativelanguage.googleapis.com') && str_contains($url, ':generateContent');
     $headers = ['Content-Type: application/json', 'Accept: application/json'];
 
-    $payload['model'] = getenv('CHAT_API_MODEL') ?: 'gpt-4o-mini';
-    $apiKey = getenv('CHAT_API_KEY');
-    if ($apiKey) {
-        $headers[] = 'Authorization: Bearer ' . $apiKey;
+    $apiKey = false;
+    if ($mode === 'api') {
+        $apiKey = !empty($config['CHAT_API_KEY']) ? $config['CHAT_API_KEY'] : getenv('CHAT_API_KEY');
+    }
+
+    if ($isGeminiNative) {
+        $contents = [];
+        foreach ($history as $msg) {
+            $contents[] = [
+                'role' => $msg['role'] === 'assistant' ? 'model' : 'user',
+                'parts' => [['text' => $msg['content']]],
+            ];
+        }
+        $payload = [
+            'systemInstruction' => [
+                'parts' => [['text' => $systemPrompt]],
+            ],
+            'contents' => $contents,
+        ];
+        if ($apiKey) {
+            $headers[] = 'x-goog-api-key: ' . $apiKey;
+        }
+    } else {
+        $messages = array_merge(
+            [['role' => 'system', 'content' => $systemPrompt]],
+            $history
+        );
+        $payload = ['messages' => $messages];
+
+        $modelSetting = $mode === 'local' ? 'CHAT_LOCAL_MODEL' : 'CHAT_API_MODEL';
+        $model = !empty($config[$modelSetting]) ? $config[$modelSetting] : getenv($modelSetting);
+        if ($mode === 'api' && !$model) {
+            $model = 'gpt-4o-mini';
+        }
+        if ($model) {
+            $payload['model'] = $model;
+        }
+        if ($apiKey) {
+            $headers[] = 'Authorization: Bearer ' . $apiKey;
+        }
     }
 
     try {
@@ -153,7 +191,12 @@ function request_chatbot(array $history): string
         throw new RuntimeException('Connexion au chatbot impossible : ' . $curlError);
     }
     if ($status < 200 || $status >= 300) {
-        throw new RuntimeException('Le serveur du chatbot a répondu avec le code HTTP ' . $status . '.');
+        $errorDetail = '';
+        $decodedError = json_decode((string) $responseBody, true);
+        if (is_array($decodedError) && isset($decodedError['error']['message'])) {
+            $errorDetail = ' (' . $decodedError['error']['message'] . ')';
+        }
+        throw new RuntimeException('Le serveur du chatbot a répondu avec le code HTTP ' . $status . $errorDetail . '.');
     }
 
     try {
@@ -162,7 +205,8 @@ function request_chatbot(array $history): string
         throw new RuntimeException('Le serveur du chatbot a renvoyé un JSON invalide.', 0, $exception);
     }
 
-    $reply = $response['choices'][0]['message']['content']
+    $reply = $response['candidates'][0]['content']['parts'][0]['text']
+        ?? $response['choices'][0]['message']['content']
         ?? $response['choices'][0]['text']
         ?? $response['reply']
         ?? $response['response']
@@ -192,6 +236,7 @@ if (!isset($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
 
+$selectedMode = $_SESSION['chat_mode'] ?? 'api';
 $error = $_SESSION['chat_error'] ?? '';
 unset($_SESSION['chat_error']);
 $replyReceived = false;
@@ -209,27 +254,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = $exception->getMessage();
         }
     } else {
-        try {
-            $history = read_history();
-            $userMessage = $_POST['message'] ?? '';
-            if (!is_string($userMessage)) {
-                throw new InvalidArgumentException('Le format du message est invalide.');
-            }
-
-            $history[] = ['role' => 'user', 'content' => preprocess_message($userMessage)];
-            save_history($history);
-
+        $postedMode = $_POST['mode'] ?? 'api';
+        if (!is_string($postedMode) || !in_array($postedMode, ['api', 'local'], true)) {
+            $error = 'Choisissez un mode de discussion valide.';
+        } else {
+            $selectedMode = $postedMode;
+            $_SESSION['chat_mode'] = $selectedMode;
             try {
-                $reply = request_chatbot($history);
-                $history[] = ['role' => 'assistant', 'content' => $reply];
+                $history = read_history();
+                $userMessage = $_POST['message'] ?? '';
+                if (!is_string($userMessage)) {
+                    throw new InvalidArgumentException('Le format du message est invalide.');
+                }
+
+                $history[] = ['role' => 'user', 'content' => preprocess_message($userMessage)];
                 save_history($history);
-                $replyReceived = true;
+
+                try {
+                    $reply = request_chatbot($history, $selectedMode);
+                    $history[] = ['role' => 'assistant', 'content' => $reply];
+                    save_history($history);
+                    $replyReceived = true;
+                } catch (RuntimeException $exception) {
+                    $error = $exception->getMessage();
+                }
             } catch (RuntimeException $exception) {
                 $error = $exception->getMessage();
+            } catch (InvalidArgumentException $exception) {
+                $error = $exception->getMessage();
             }
-        } catch (InvalidArgumentException | RuntimeException $exception) {
-            $error = $exception->getMessage();
         }
+    }
+
+    $isAjax = isset($_POST['ajax']) || ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'XMLHttpRequest';
+    if ($isAjax) {
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'ok' => $error === '',
+            'reply' => $reply ?? null,
+            'error' => $error !== '' ? $error : null,
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
     }
 
     if ($error !== '') {
@@ -290,7 +355,10 @@ try {
         @keyframes status-pulse { 50% { opacity: .4; } }
         .notice { margin: 0; padding: 10px 14px; color: #7a291d; background: #fff0ed; font-size: .82rem; }
         .composer { padding: 12px; background: #fff; border-top: 1px solid var(--khaki-border); }
-        .composer form { display: flex; align-items: flex-end; gap: 8px; }
+        .composer form { display: flex; flex-direction: column; gap: 8px; }
+        .mode-choice { display: flex; align-items: center; gap: 8px; color: #514d43; font-size: .78rem; }
+        .mode-choice select { padding: 4px 8px; border: 1px solid var(--khaki-border); border-radius: 7px; color: #302d27; background: #fff; font: inherit; }
+        .composer-row { display: flex; align-items: flex-end; gap: 8px; }
         textarea { flex: 1; min-width: 0; height: 42px; resize: none; overflow-y: hidden; min-height: 42px; max-height: 96px; padding: 11px 12px; border: 1px solid var(--khaki-border); border-radius: 12px; background: #fff; font-size: .88rem; }
         textarea:focus, button:focus-visible { outline: 3px solid #b7ad79; outline-offset: 2px; }
         .send { min-height: 42px; padding: 0 14px; border: 0; border-radius: 11px; color: #fff; background: var(--burgundy); font-size: .84rem; font-weight: 600; }
@@ -343,9 +411,18 @@ try {
     <div class="composer">
         <form id="message-form" method="post">
             <input type="hidden" name="csrf_token" value="<?= escape_html($_SESSION['csrf_token']) ?>">
-            <label class="sr-only" for="message">Votre message</label>
-            <textarea id="message" name="message" placeholder="Écrivez votre question…" rows="1" required></textarea>
-            <button class="send" type="submit">Envoyer</button>
+            <label class="mode-choice" for="mode">
+                Modèle :
+                <select id="mode" name="mode">
+                    <option value="api"<?= $selectedMode === 'api' ? ' selected' : '' ?>>API</option>
+                    <option value="local"<?= $selectedMode === 'local' ? ' selected' : '' ?>>Modèle local</option>
+                </select>
+            </label>
+            <div class="composer-row">
+                <label class="sr-only" for="message">Votre message</label>
+                <textarea id="message" name="message" placeholder="Écrivez votre question…" rows="1" required></textarea>
+                <button class="send" type="submit">Envoyer</button>
+            </div>
         </form>
     </div>
 </main>
@@ -370,7 +447,47 @@ try {
         }, 1500);
     }
 
-    document.querySelector('#message-form').addEventListener('submit', () => {
+    const messageForm = document.querySelector('#message-form');
+    const sendButton = document.querySelector('.send');
+
+    function showNotice(text) {
+        let notice = chatWindow.querySelector('.notice');
+        if (!notice) {
+            notice = document.createElement('p');
+            notice.className = 'notice';
+            notice.setAttribute('role', 'alert');
+            chatWindow.insertBefore(notice, document.querySelector('.composer'));
+        }
+        notice.textContent = text;
+    }
+
+    function clearNotice() {
+        const notice = chatWindow.querySelector('.notice');
+        if (notice) {
+            notice.remove();
+        }
+    }
+
+    messageForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const text = messageInput.value.trim();
+        if (!text) {
+            return;
+        }
+
+        clearNotice();
+        const formData = new FormData(messageForm);
+        formData.append('ajax', '1');
+
+        const userBubble = document.createElement('article');
+        userBubble.className = 'message user';
+        userBubble.textContent = text;
+        conversation.appendChild(userBubble);
+
+        messageInput.value = '';
+        messageInput.style.height = 'auto';
+        messageInput.style.overflowY = 'hidden';
+
         chatWindow.classList.add('is-thinking');
         chatStatus.textContent = 'ChatMia réfléchit…';
 
@@ -381,7 +498,51 @@ try {
         typingIndicator.innerHTML = '<span></span><span></span><span></span>';
         conversation.appendChild(typingIndicator);
         conversation.scrollTop = conversation.scrollHeight;
-        document.querySelector('.send').disabled = true;
+        sendButton.disabled = true;
+
+        try {
+            const response = await fetch(window.location.href, {
+                method: 'POST',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                body: formData,
+            });
+            const rawText = await response.text();
+            let data;
+            try {
+                data = JSON.parse(rawText);
+            } catch (parseErr) {
+                throw new Error('Réponse invalide du serveur (HTTP ' + response.status + ').');
+            }
+
+            typingIndicator.remove();
+            chatWindow.classList.remove('is-thinking');
+
+            if (data.ok && data.reply !== null) {
+                const assistantBubble = document.createElement('article');
+                assistantBubble.className = 'message assistant';
+                assistantBubble.textContent = data.reply;
+                conversation.appendChild(assistantBubble);
+                conversation.scrollTop = conversation.scrollHeight;
+
+                chatWindow.classList.add('is-replying');
+                chatStatus.textContent = 'ChatMia vous répond';
+                window.setTimeout(() => {
+                    chatWindow.classList.remove('is-replying');
+                    chatStatus.textContent = 'À votre écoute';
+                }, 1500);
+            } else {
+                chatStatus.textContent = 'À votre écoute';
+                showNotice(data.error || 'Une erreur est survenue.');
+            }
+        } catch (err) {
+            typingIndicator.remove();
+            chatWindow.classList.remove('is-thinking');
+            chatStatus.textContent = 'À votre écoute';
+            showNotice(err && err.message ? err.message : 'Impossible de contacter le serveur.');
+        } finally {
+            sendButton.disabled = false;
+            messageInput.focus();
+        }
     });
     document.querySelector('#minimize-chat').addEventListener('click', () => {
         chatWindow.classList.add('is-hidden');
