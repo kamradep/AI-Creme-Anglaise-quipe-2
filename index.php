@@ -182,10 +182,10 @@ function request_chatbot(array $history, string $mode): string
         CURLOPT_TIMEOUT => 90,
     ]);
 
+    set_time_limit(120);
     $responseBody = curl_exec($curl);
     $curlError = curl_error($curl);
     $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-    curl_close($curl);
 
     if ($responseBody === false) {
         throw new RuntimeException('Connexion au chatbot impossible : ' . $curlError);
@@ -511,7 +511,7 @@ try {
             try {
                 data = JSON.parse(rawText);
             } catch (parseErr) {
-                throw new Error('Réponse invalide du serveur (HTTP ' + response.status + ').');
+                throw new Error('Réponse invalide du serveur (HTTP ' + response.status + ') : ' + rawText.slice(0, 120));
             }
 
             typingIndicator.remove();
