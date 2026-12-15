@@ -19,3 +19,6 @@ Pour installer l'ia local voicie les commandes a suivres:
   https://www.python.org/downloads/
   de que l'installation est faite il soufi d'installer l'ia en locale :
 - pip install transformers
+
+ De que l'instalation est faite voici la commander pour le faire tester :
+- python run_1.7B.py "votre question"
