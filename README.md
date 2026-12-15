@@ -10,8 +10,6 @@ Dans l’interface, choisissez **API** ou **Modèle local** avant d’envoyer un
 
 > Pensez à ne jamais publier de clé API ou d’autre information confidentielle sur GitHub !!!!
 
-
-
 Pour installer l'ia local voicie les commandes a suivres:
 
 - python --version
