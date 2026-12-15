@@ -243,10 +243,10 @@ function call_chat_api(
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
         CURLOPT_CONNECTTIMEOUT => 5,
-        CURLOPT_TIMEOUT => $timeoutSeconds,
+        CURLOPT_TIMEOUT => 120,
     ]);
 
-    set_time_limit(120);
+    set_time_limit(150);
     $responseBody = curl_exec($curl);
     $curlError = curl_error($curl);
     $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
