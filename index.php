@@ -571,6 +571,14 @@ try {
         messageInput.style.height = Math.min(messageInput.scrollHeight, 96) + 'px';
         messageInput.style.overflowY = messageInput.scrollHeight > 96 ? 'auto' : 'hidden';
     });
+    messageInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            if (!sendButton.disabled) {
+                messageForm.requestSubmit();
+            }
+        }
+    });
     const chatWindow = document.querySelector('#chat-window');
     const chatStatus = document.querySelector('#chat-status');
     const openChat = document.querySelector('#open-chat');
