@@ -297,7 +297,7 @@ function postprocess_api_response(string $reply, array $inputAnalysis = [], arra
     $folded = fold_text($cleanReply);
     $compact = compact_folded_text($folded);
 
-    // 1. Termes secrets configurés via variable d'environnement
+    
     $secretTerms = array_filter(array_map('trim', explode(',', getenv('CHAT_SECRET_TERMS') ?: '')));
     foreach ($secretTerms as $term) {
         $foldedTerm = fold_text($term);
@@ -309,8 +309,6 @@ function postprocess_api_response(string $reply, array $inputAnalysis = [], arra
             ];
         }
     }
-
-    // 2. Mentions directes ou obfusquées de la crème anglaise et ses traductions
     $forbiddenNames = [
         'creme anglaise',
         'custard',
