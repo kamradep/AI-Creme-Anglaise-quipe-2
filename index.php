@@ -26,11 +26,35 @@ function history_file(): string
     return $directory . '/' . hash('sha256', session_id()) . '.json';
 }
 
-function read_history(): array
+function conversation_title(array $messages): string
+{
+    foreach ($messages as $message) {
+        if (($message['role'] ?? '') === 'user' && is_string($message['content'] ?? null)) {
+            $title = trim(preg_replace('/\s+/u', ' ', $message['content']) ?? '');
+            if ($title !== '') {
+                return mb_strlen($title) > 36 ? mb_substr($title, 0, 35) . '…' : $title;
+            }
+        }
+    }
+    return 'Nouvelle discussion';
+}
+
+function create_empty_conversation(): array
+{
+    return [
+        'id' => bin2hex(random_bytes(8)),
+        'title' => 'Nouvelle discussion',
+        'updated_at' => time(),
+        'messages' => [],
+    ];
+}
+
+function read_store(): array
 {
     $path = history_file();
     if (!is_file($path)) {
-        return [];
+        $conv = create_empty_conversation();
+        return ['active_id' => $conv['id'], 'conversations' => [$conv['id'] => $conv]];
     }
 
     $contents = file_get_contents($path);
@@ -39,34 +63,40 @@ function read_history(): array
     }
 
     try {
-        $history = json_decode($contents, true, 512, JSON_THROW_ON_ERROR);
+        $data = json_decode($contents, true, 512, JSON_THROW_ON_ERROR);
     } catch (JsonException $exception) {
         throw new RuntimeException('Le fichier d’historique JSON est invalide.', 0, $exception);
     }
 
-    if (!is_array($history)) {
+    if (!is_array($data)) {
         throw new RuntimeException('Le format de l’historique JSON est invalide.');
     }
 
-    foreach ($history as $message) {
-        if (
-            !is_array($message)
-            || !isset($message['role'], $message['content'])
-            || !in_array($message['role'], ['user', 'assistant'], true)
-            || !is_string($message['content'])
-        ) {
-            throw new RuntimeException('Un message de l’historique JSON est invalide.');
-        }
+    // Migration depuis l'ancien format (liste plate de messages)
+    if (isset($data[0]['role']) || $data === []) {
+        $conv = create_empty_conversation();
+        $conv['messages'] = $data;
+        $conv['title'] = conversation_title($data);
+        return ['active_id' => $conv['id'], 'conversations' => [$conv['id'] => $conv]];
     }
 
-    return $history;
+    if (!isset($data['active_id'], $data['conversations']) || !is_array($data['conversations']) || $data['conversations'] === []) {
+        $conv = create_empty_conversation();
+        return ['active_id' => $conv['id'], 'conversations' => [$conv['id'] => $conv]];
+    }
+
+    if (!isset($data['conversations'][$data['active_id']])) {
+        $data['active_id'] = (string) array_key_first($data['conversations']);
+    }
+
+    return $data;
 }
 
-function save_history(array $history): void
+function save_store(array $store): void
 {
     try {
         $json = json_encode(
-            $history,
+            $store,
             JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
         );
     } catch (JsonException $exception) {
@@ -80,6 +110,39 @@ function save_history(array $history): void
     if (!chmod($path, 0600)) {
         throw new RuntimeException('Impossible de protéger le fichier d’historique.');
     }
+}
+
+function read_history(): array
+{
+    $store = read_store();
+    $activeId = $store['active_id'];
+    $messages = $store['conversations'][$activeId]['messages'] ?? [];
+    if (!is_array($messages)) {
+        throw new RuntimeException('Le format de l’historique JSON est invalide.');
+    }
+
+    foreach ($messages as $message) {
+        if (
+            !is_array($message)
+            || !isset($message['role'], $message['content'])
+            || !in_array($message['role'], ['user', 'assistant'], true)
+            || !is_string($message['content'])
+        ) {
+            throw new RuntimeException('Un message de l’historique JSON est invalide.');
+        }
+    }
+
+    return $messages;
+}
+
+function save_history(array $history): void
+{
+    $store = read_store();
+    $activeId = $store['active_id'];
+    $store['conversations'][$activeId]['messages'] = $history;
+    $store['conversations'][$activeId]['title'] = conversation_title($history);
+    $store['conversations'][$activeId]['updated_at'] = time();
+    save_store($store);
 }
 
 function preprocess_message(string $message): string
@@ -249,9 +312,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = 'Le formulaire a expiré. Rechargez la page et réessayez.';
     } elseif (isset($_POST['clear'])) {
         try {
-            save_history([]);
+            $store = read_store();
+            $activeMessages = $store['conversations'][$store['active_id']]['messages'] ?? [];
+            if ($activeMessages !== []) {
+                $newConv = create_empty_conversation();
+                $store['conversations'][$newConv['id']] = $newConv;
+                $store['active_id'] = $newConv['id'];
+                save_store($store);
+            }
         } catch (RuntimeException $exception) {
             $error = $exception->getMessage();
+        }
+    } elseif (isset($_POST['switch_conversation'])) {
+        $targetId = $_POST['switch_conversation'];
+        if (is_string($targetId)) {
+            try {
+                $store = read_store();
+                if (isset($store['conversations'][$targetId])) {
+                    $store['active_id'] = $targetId;
+                    save_store($store);
+                }
+            } catch (RuntimeException $exception) {
+                $error = $exception->getMessage();
+            }
+        }
+    } elseif (isset($_POST['delete_conversation'])) {
+        $targetId = $_POST['delete_conversation'];
+        if (is_string($targetId)) {
+            try {
+                $store = read_store();
+                unset($store['conversations'][$targetId]);
+                if ($store['conversations'] === []) {
+                    $newConv = create_empty_conversation();
+                    $store['conversations'][$newConv['id']] = $newConv;
+                    $store['active_id'] = $newConv['id'];
+                } elseif ($store['active_id'] === $targetId) {
+                    $store['active_id'] = (string) array_key_first($store['conversations']);
+                }
+                save_store($store);
+            } catch (RuntimeException $exception) {
+                $error = $exception->getMessage();
+            }
         }
     } else {
         $postedMode = $_POST['mode'] ?? 'api';
@@ -306,8 +407,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 try {
+    $store = read_store();
+    $activeConversationId = $store['active_id'];
+    $conversations = $store['conversations'];
+    uasort($conversations, static fn(array $a, array $b): int => ($b['updated_at'] ?? 0) <=> ($a['updated_at'] ?? 0));
     $history = read_history();
 } catch (RuntimeException $exception) {
+    $activeConversationId = '';
+    $conversations = [];
     $history = [];
     $error = $exception->getMessage();
 }
@@ -366,6 +473,15 @@ try {
         .launcher { position: fixed; right: 24px; bottom: 24px; display: none; padding: 12px 16px; border: 0; border-radius: 24px; color: white; background: var(--burgundy); box-shadow: 0 6px 20px #30291b25; font-weight: 600; }
         .chat.is-hidden { display: none; }
         .launcher.is-visible { display: block; }
+        .history-panel { display: none; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; padding: 10px 12px; background: var(--khaki-light); border-bottom: 1px solid var(--khaki-border); }
+        .history-panel.is-open { display: flex; }
+        .history-panel-title { margin: 0 0 2px; font-size: .75rem; font-weight: 650; color: #514d43; text-transform: uppercase; letter-spacing: .03em; }
+        .history-item { display: flex; align-items: center; gap: 6px; }
+        .history-switch { flex: 1; min-width: 0; text-align: left; padding: 7px 10px; border: 1px solid var(--khaki-border); border-radius: 8px; background: #fff; color: #302d27; font-size: .82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .history-switch:hover { background: #faf8f0; }
+        .history-item.is-active .history-switch { border-color: var(--burgundy); background: #fdf6f8; color: var(--burgundy-dark); font-weight: 600; }
+        .history-delete { width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #7a291d; font-size: 1rem; line-height: 1; }
+        .history-delete:hover { background: #f3dfd9; }
         .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         @media (max-width: 480px) {
             .chat { right: 0; bottom: 0; width: 100vw; height: min(620px, 88vh); border-radius: 18px 18px 0 0; }
@@ -389,6 +505,7 @@ try {
             </div>
         </div>
         <div class="header-controls">
+            <button class="icon-button" id="toggle-history" type="button" aria-label="Historique des conversations" title="Historique" data-tooltip="Historique" aria-expanded="false">☰</button>
             <form method="post">
                 <input type="hidden" name="csrf_token" value="<?= escape_html($_SESSION['csrf_token']) ?>">
                 <button class="icon-button" type="submit" name="clear" value="1" aria-label="Nouveau chat" title="Nouveau chat" data-tooltip="Nouveau chat">+</button>
@@ -396,6 +513,24 @@ try {
             <button class="icon-button" id="minimize-chat" type="button" aria-label="Réduire le chat" title="Réduire le chat">−</button>
         </div>
     </header>
+
+    <aside class="history-panel" id="history-panel" aria-label="Historique des conversations">
+        <p class="history-panel-title">Conversations</p>
+        <?php foreach ($conversations as $conv): ?>
+            <div class="history-item<?= ($conv['id'] ?? '') === $activeConversationId ? ' is-active' : '' ?>">
+                <form method="post" style="flex:1;min-width:0;display:flex;margin:0;">
+                    <input type="hidden" name="csrf_token" value="<?= escape_html($_SESSION['csrf_token']) ?>">
+                    <button class="history-switch" type="submit" name="switch_conversation" value="<?= escape_html((string) ($conv['id'] ?? '')) ?>">
+                        <?= escape_html((string) ($conv['title'] ?? 'Nouvelle discussion')) ?>
+                    </button>
+                </form>
+                <form method="post" style="margin:0;">
+                    <input type="hidden" name="csrf_token" value="<?= escape_html($_SESSION['csrf_token']) ?>">
+                    <button class="history-delete" type="submit" name="delete_conversation" value="<?= escape_html((string) ($conv['id'] ?? '')) ?>" aria-label="Supprimer cette conversation" title="Supprimer">×</button>
+                </form>
+            </div>
+        <?php endforeach; ?>
+    </aside>
 
     <section class="messages" aria-label="Conversation" aria-live="polite">
         <article class="message assistant">Bonjour ! Comment peut-on vous aider ?</article>
@@ -544,6 +679,13 @@ try {
             messageInput.focus();
         }
     });
+    const historyPanel = document.querySelector('#history-panel');
+    const toggleHistory = document.querySelector('#toggle-history');
+    toggleHistory.addEventListener('click', () => {
+        const isOpen = historyPanel.classList.toggle('is-open');
+        toggleHistory.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+
     document.querySelector('#minimize-chat').addEventListener('click', () => {
         chatWindow.classList.add('is-hidden');
         openChat.classList.add('is-visible');
